@@ -217,7 +217,7 @@ timeout, 2 bad flags, 3 target not found or ambiguous, 4 server unreachable, 130
 | namespace | `rex server run --listen unix://PATH --state-dir DIR`, then `REX_SERVER=unix://PATH` and `--autostart=false` on every call | tested: a fresh server lists `{"sessions":[]}` and shares nothing with the user's own server. See "The server" below |
 | `list` | `rex ls --json` -> `{"sessions":[{"session_id","label"}]}` | tested: those two keys only. name = `label`. `cols`/`rows` from block method `size`, `cwd` from `process` (`foreground.cwd`), for every session in one `rex do` (Speed, below). No `activity_epoch` (below) |
 | `create` | `rex new NAME --shell=none [--cwd DIR] [--env K=V]... --json -- ARGV...` | tested: `--shell=none` execs ARGV word by word, so nothing to quote; `-- -kl` fails with `executable "-kl" not found` (exit 1) and touches no other session; `--cwd` and `--env` reach the program. Prints the `session_id` and the block id |
-| `attach` | none | **cannot offer yet** (below). Answer `unsupported` |
+| `attach` | none in the CLI; a client of the shim's own on rex's control and data WebSockets | tested: see "attach" below. `rex block stream` answers `not implemented` |
 | `kill` | `rex kill SESSION_ID` | tested: exit 0, and exit 3 (`no_session`) when the session is gone |
 | `rename` | keep the alias in the shim (a file in the namespace) | `rex session rename ID LABEL` works (tested) but it changes the label, which is the dch name |
 | `read` | plain: `rex capture -s ID --trim`. `--ansi` and the cursor: `rex block call -s ID format '{"format":"vt","trim":true,"extra_cursor":true}'` | tested: the vt `content` ends with the cursor as `ESC[row;colH`, 1-based (`ESC[2;3H` after `ab` on line 2) |
@@ -264,17 +264,45 @@ What the shim does itself (each point tested unless it says otherwise):
   left out or cached, and `read`, `send`, `status` and `kill` can each resolve the name and act in one. What is
   left is the shim's own start: `python3 -c pass` took 34 ms here.
 
-**attach.** `rex block stream BLOCK [DATA_REF]` is in the CLI and the docs but answers
-`command "rex block stream" is not implemented`. `rex send` with no TEXT reads stdin to EOF before it sends
-anything, so it cannot carry live typing. The documented way to stream a terminal is a data connection:
-`data.connect` gives a one-time ticket for a WebSocket to `/api/data` (subprotocol `rex.data.terminal.v1`), and
-that connection's HELLO and frame format are not in the public docs. Until `block stream` works or the format is
-published, answer `unsupported`: Prosper then has no embedded terminal for rex. The other pieces of a client are
-there: block method `write` types text, and `resize` set 100x30 at once on a block no client owns.
+**attach.** rex ships no pty client: `rex block stream BLOCK [DATA_REF]` is in the CLI and the docs but answers
+`command "rex block stream" is not implemented`, and `rex send` with no TEXT reads stdin to EOF before it sends
+anything. A shim can be its own client, over two WebSockets on the server's socket. The server describes both
+itself: `GET /llms.txt` on the socket, sections "The Control Connection" and "Data Connections" (the website docs
+leave the frame layout out). Each point below is tested, with a Python client that uses the standard library only:
 
-**rex cannot offer:** attach (so no embedded terminal), `not_reading`, a native `activity_epoch`. `history`/`revive`
-map only loosely to `program_resume_records` (per block, no cross-restart list): leave them out. No rex shim has
-been run against the conformance kit yet.
+- **Control** (`/api/control`, subprotocol `rex.control.v1`). A JSON `hello`, then requests. `session.attach` names
+  the session's block; `session.own_block` with mode `take` and then `com.superlogical.terminal.resize` make the
+  session the size of the pty (rex applies a size from the block's owner). Do both again on every SIGWINCH, and when
+  input arrives after another client resized the session. `com.superlogical.terminal.write` types the pty's input.
+  Responses come in any order: two writes on their way at once reached the program swapped, so send the next write
+  when the last one is answered.
+- **Data** (`/api/data`, subprotocol `rex.data.terminal.v1`). `data.connect` gives a 16-byte ticket; the HELLO is
+  `0x01` and the ticket; the last 8 bytes of the 32-byte WELCOME are a nonce. The stream opens with a binary
+  snapshot (`GHOSTSNP`) that only a Ghostty-based terminal can read: skip to rex's first own message, `ESC _
+  rex1;NONCE;JSON ESC \`. After it the bytes are the program's output; take rex's own messages out (a `resize`
+  follows the snapshot; `child_exited` means the program ended, so exit non-zero).
+- **First screen.** Block method `format` with `"format":"vt"`, `unwrap` and the `extra_*` switches redraws the
+  scrollback and the screen with their modes, tab stops, scrolling region and cursor; write it after an `ESC c`.
+  Leave `extra_palette` out, or the session's colours replace the terminal's. Send the request back to back with the
+  HELLO, so next to nothing is in both or in neither. `format` covers only the screen in use: a client that attached
+  while a program was on the alternate screen redraws once more when it leaves (DECRST 47, 1047 or 1049 in the
+  stream), or its primary screen stays empty.
+- **Queries.** rex's terminal answers the program's queries itself, with no client attached: DSR, DA (all three),
+  the kitty keyboard query, XTVERSION, DECRQM, the size reports 14, 16, 18 and 19, XTGETTCAP, DECRQSS, an OSC 4
+  colour and a kitty graphics query. Drop those from the stream. Left in, the terminal on the pty answers a second
+  time and that answer is typed into the session. rex left OSC 10, 11 and 12 unanswered, so those pass through.
+- **Detach.** The pty closing, SIGHUP or SIGTERM: close both WebSockets with status 1000 (the stream ends with it,
+  and the client leaves the session) and exit 0. Nothing but the screen goes to the pty.
+
+Checked by running the client inside a second rex session and comparing the two screens with `read`: the first
+screen with wide and wrapped lines, a pager and vim on the alternate screen, a second client joining mid-edit, a
+resize from either client, 300000 lines of fast output, a client attaching mid-output (no line lost or doubled), 96
+KB typed through the client, and the program's exit. The first screen byte came 55 ms after the client started. Not
+checked: the client on Prosper's own embedded terminal.
+
+**rex cannot offer:** `not_reading`, a native `activity_epoch`. `history`/`revive` map only loosely to
+`program_resume_records` (per block, no cross-restart list): leave them out. A Python shim built on this map, not in
+this repo yet, passes the conformance kit: 36 passed, 0 failed, 16 skipped (the optional verbs it does not list).
 
 ## Target: herdr
 
